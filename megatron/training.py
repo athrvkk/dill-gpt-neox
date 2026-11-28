@@ -638,20 +638,21 @@ def forward_step(
         ):
             loss_mask = loss_mask[:, : neox_args.curriculum_seqlen].contiguous()
             labels = labels[:, : neox_args.curriculum_seqlen].contiguous()
+        # The cross entropy returns log Z too, so the z-loss reuses its softmax instead of a second
+        # fp32 copy of the logits (64 x 2048 x 50304 x 4 bytes = 25 GB at the default batch).
         loss = cross_entropy(
-            outputs, (labels, loss_mask), _fp16=neox_args.fp16_lm_cross_entropy
+            outputs,
+            (labels, loss_mask),
+            _fp16=neox_args.fp16_lm_cross_entropy,
+            return_z_loss=neox_args.z_loss > 0,
         )
+        if neox_args.z_loss > 0:
+            loss, z_loss = loss
         # Logged under OLMo-core's metric names; lm_loss is CE (+ z-loss when z_loss > 0).
         metrics["CE loss"] = loss.detach()
         if neox_args.z_loss > 0:
             # z-loss (PaLM, arXiv:2204.02311): z_loss * log(Z)^2, averaged over unmasked tokens,
             # computed like OLMo-core's z_loss_multiplier.
-            assert (
-                neox_args.model_parallel_size == 1
-            ), "LM z-loss assumes each rank holds the full vocab"
-            log_z = torch.logsumexp(outputs.float(), dim=-1).view(-1)
-            mask = loss_mask.view(-1).float()
-            z_loss = torch.sum(log_z**2 * mask) / mask.sum()
             metrics["Z loss"] = neox_args.z_loss * z_loss.detach()
             metrics["Z loss unscaled"] = z_loss.detach()
             loss = loss + neox_args.z_loss * z_loss

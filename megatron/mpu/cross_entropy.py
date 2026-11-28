@@ -25,8 +25,13 @@ from .utils import VocabUtility
 
 
 class _VocabParallelCrossEntropy(torch.autograd.Function):
+    """Returns (per-token CE loss, per-token log Z = logsumexp of the logits). log Z feeds the z-loss: its gradient,
+    softmax, is added in backward from the saved softmax, so the z-loss needs no extra copy of the logits."""
+
     @staticmethod
     def forward(ctx, vocab_parallel_logits, target):
+        # backward then gets None (not zeros) for an unused log Z, and keeps the plain CE gradient path
+        ctx.set_materialize_grads(False)
 
         # Maximum value along vocab dimension across all GPUs.
         logits_max = torch.max(vocab_parallel_logits, dim=-1)[0]
@@ -83,15 +88,17 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
 
         # Loss = log(sum(exp(logits))) - predicted-logit.
         loss = torch.log(sum_exp_logits) - predicted_logits
+        # log Z of the original logits (the max was subtracted in place above); global across ranks
+        log_z = torch.log(sum_exp_logits) + logits_max
 
         # Store softmax, target-mask and masked-target for backward pass.
         exp_logits.div_(sum_exp_logits.unsqueeze(dim=-1))
         ctx.save_for_backward(exp_logits, target_mask, masked_target_1d)
 
-        return loss
+        return loss, log_z
 
     @staticmethod
-    def backward(ctx, grad_output):
+    def backward(ctx, grad_output, grad_log_z):
 
         # Retrieve tensors from the forward path.
         softmax, target_mask, masked_target_1d = ctx.saved_tensors
@@ -101,17 +108,26 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
         # For simplicity, work with the 2D gradient.
         partition_vocab_size = softmax.size()[-1]
         grad_2d = grad_input.view(-1, partition_vocab_size)
-
-        # Add the gradient from matching classes.
         arange_1d = torch.arange(start=0, end=grad_2d.size()[0], device=grad_2d.device)
-        grad_2d[arange_1d, masked_target_1d] -= 1.0 - target_mask.view(-1).float()
+        not_masked = 1.0 - target_mask.view(-1).float()
+        if grad_output is None:
+            grad_output = torch.zeros_like(target_mask, dtype=softmax.dtype)
 
-        # Finally elementwise multiplication with the output gradients.
-        grad_input.mul_(grad_output.unsqueeze(dim=-1))
+        if grad_log_z is None:  # plain CE: the original NeoX operations, in the original order
+            # Add the gradient from matching classes.
+            grad_2d[arange_1d, masked_target_1d] -= not_masked
+            # Finally elementwise multiplication with the output gradients.
+            grad_input.mul_(grad_output.unsqueeze(dim=-1))
+        else:
+            # d loss / d logits = softmax - onehot(target), d log Z / d logits = softmax:
+            # softmax * (g_loss + g_logZ) - onehot(target) * g_loss
+            grad_input.mul_((grad_output + grad_log_z).unsqueeze(dim=-1))
+            grad_2d[arange_1d, masked_target_1d] -= not_masked * grad_output.view(-1)
 
         return grad_input, None
 
 
-def vocab_parallel_cross_entropy(vocab_parallel_logits, target):
-    """Helper function for the cross entropy."""
-    return _VocabParallelCrossEntropy.apply(vocab_parallel_logits, target)
+def vocab_parallel_cross_entropy(vocab_parallel_logits, target, return_log_z=False):
+    """Helper function for the cross entropy: per-token losses, and per-token log Z if return_log_z."""
+    loss, log_z = _VocabParallelCrossEntropy.apply(vocab_parallel_logits, target)
+    return (loss, log_z) if return_log_z else loss

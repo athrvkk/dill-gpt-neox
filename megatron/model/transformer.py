@@ -310,14 +310,11 @@ class ParallelSelfAttention(nn.Module):
 
         self.use_qk_layernorm = neox_args.use_qk_layernorm
         if self.use_qk_layernorm:
+            # Per head over head_dim (Dehghani et al. 2023), one norm shared by Q and K as in stock NeoX.
+            # Not [heads, head_dim]: that normalizes across heads, and its weight-gradient shape broke the
+            # backward pass on GPU ("NativeLayerNormBackward0 ... got [32] but expected [4, 32]").
             norm, eps = get_norm(neox_args)
-            self.qk_layernorm = norm(
-                [
-                    self.num_attention_heads_per_partition,
-                    self.hidden_size_per_attention_head,
-                ],
-                eps=eps,
-            )
+            self.qk_layernorm = norm(self.hidden_size_per_attention_head, eps=eps)
 
         self.sliding_window_width = neox_args.sliding_window_width
 

@@ -363,7 +363,10 @@ def training_log(
     # (optional) Log optimizer states / grad and param norms every optimizer_stats_interval steps
     log_stats_now = iteration % neox_args.optimizer_stats_interval == 0
     if neox_args.log_optimizer_states and log_stats_now:
-        for k, v in optimizer.state_dict()["optimizer_state_dict"]["state"].items():
+        # The wrapped torch optimizer: DeepSpeed's fp16 optimizer nests its state under "optimizer_state_dict",
+        # the bf16 one doesn't (KeyError), but both keep the torch optimizer as .optimizer.
+        base_optimizer = getattr(optimizer, "optimizer", optimizer)
+        for k, v in base_optimizer.state_dict()["state"].items():
             for ki, vi in v.items():  # step, module
                 if ki != "step":
                     opt_state_norm = torch.norm(vi) if hasattr(vi, "dim") else vi

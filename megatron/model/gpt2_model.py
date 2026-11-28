@@ -57,7 +57,7 @@ def gpt2_attention_mask_func(attention_scores, ltor_mask):
     return attention_scores
 
 
-def cross_entropy(output, labels, _fp16=False):
+def cross_entropy(output, labels, _fp16=False, return_z_loss=False):
     """From pretrain_gpt2:forward_step()"""
     """
     if self.fp16_lm_cross_entropy:
@@ -68,13 +68,16 @@ def cross_entropy(output, labels, _fp16=False):
         return loss
     """
     labels, loss_mask = labels[0], labels[1]
+    logits = output.contiguous() if _fp16 else output.float().contiguous()
     if _fp16:
         assert output.dtype == torch.half and loss_mask.dtype == torch.half
-        losses = mpu.vocab_parallel_cross_entropy(output.contiguous(), labels)
-    else:
-        losses = mpu.vocab_parallel_cross_entropy(output.float().contiguous(), labels)
+    losses, log_z = mpu.vocab_parallel_cross_entropy(logits, labels, return_log_z=True)
     loss_mask = loss_mask.view(-1)
     loss = torch.sum(losses.view(-1) * loss_mask) / loss_mask.sum()
+    if return_z_loss:
+        # z-loss (PaLM, arXiv:2204.02311) before its coefficient: log(Z)^2 averaged over unmasked tokens
+        z_loss = torch.sum(log_z.view(-1).float() ** 2 * loss_mask) / loss_mask.sum()
+        return loss, z_loss
     return loss
 
 
