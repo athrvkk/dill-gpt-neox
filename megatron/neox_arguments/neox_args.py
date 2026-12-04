@@ -189,6 +189,23 @@ class NeoXArgsModel(NeoXArgsTemplate):
     Use QK Normalization
     """
 
+    qk_layernorm_weight_decay: bool = False
+    """
+    Apply weight decay to the QK-norm gain (use_qk_layernorm). Its bias, and every other norm's parameters, stay
+    without weight decay.
+    """
+
+    branch_output_norm: bool = False
+    """
+    Post-LN branches: normalize each branch's output instead of its input. With gpt_j_residual
+      x = x + ln1(attn(x)) + ln2(mlp(x))
+    otherwise
+      x = x + ln1(attn(x)); x = x + ln2(mlp(x))
+    The norms live in attention.output_layernorm / mlp.output_layernorm (applied to output + bias, so those modules
+    return a bias of None); input_layernorm / post_attention_layernorm become identities. Assumes
+    model_parallel_size == 1, dense MLPs and no Transformer Engine layers.
+    """
+
     layernorm_epsilon: float = 1.0e-5
     """
     Layer norm epsilon.

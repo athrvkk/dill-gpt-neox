@@ -55,6 +55,10 @@ def load(neox_args=None):
         if int(bare_metal_major) >= 12:
             cc_flag.append("-gencode")
             cc_flag.append("arch=compute_90,code=sm_90")
+        if (int(bare_metal_major), int(bare_metal_minor)) >= (12, 8):
+            # Blackwell (CUDA 12.8+): B200 (sm_100) and RTX 50xx / RTX PRO 6000 (sm_120).
+            cc_flag += ["-gencode", "arch=compute_100,code=sm_100"]
+            cc_flag += ["-gencode", "arch=compute_120,code=sm_120"]
 
     # Build path
     srcpath = pathlib.Path(__file__).parent.absolute()

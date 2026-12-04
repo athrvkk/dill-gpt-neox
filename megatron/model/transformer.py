@@ -162,6 +162,13 @@ class ParallelMLP(nn.Module):
             bias=neox_args.use_bias_in_mlp,
         )
 
+        # branch_output_norm (post-LN): normalize this branch's output (+ bias) before it joins the residual
+        self.output_layernorm = None
+        if neox_args.branch_output_norm:
+            assert mpu.get_model_parallel_world_size() == 1, "branch_output_norm assumes model_parallel_size == 1"
+            norm, eps = get_norm(neox_args)
+            self.output_layernorm = norm(neox_args.hidden_size, eps=eps)
+
     def forward(self, hidden_states):
         # [s, b, intermediate_size]
         intermediate_parallel, bias_parallel = self.linear1(hidden_states)
@@ -176,6 +183,9 @@ class ParallelMLP(nn.Module):
 
         # [s, b, h]
         output, output_bias = self.linear2(intermediate_parallel)
+        if self.output_layernorm is not None:
+            output = self.output_layernorm(output if output_bias is None else output + output_bias)
+            output_bias = None
         return output, output_bias
 
 
@@ -315,6 +325,18 @@ class ParallelSelfAttention(nn.Module):
             # backward pass on GPU ("NativeLayerNormBackward0 ... got [32] but expected [4, 32]").
             norm, eps = get_norm(neox_args)
             self.qk_layernorm = norm(self.hidden_size_per_attention_head, eps=eps)
+            if neox_args.qk_layernorm_weight_decay:
+                # get_params_for_weight_decay_optimization puts this gain (not the bias) in the weight-decay group
+                gain = getattr(self.qk_layernorm, "weight", getattr(self.qk_layernorm, "scale", None))
+                assert gain is not None, f"qk_layernorm_weight_decay: {neox_args.norm} has no gain"
+                gain._weight_decay = True
+
+        # branch_output_norm (post-LN): normalize this branch's output (+ bias) before it joins the residual
+        self.output_layernorm = None
+        if neox_args.branch_output_norm:
+            assert world_size == 1, "branch_output_norm assumes model_parallel_size == 1"
+            norm, eps = get_norm(neox_args)
+            self.output_layernorm = norm(neox_args.hidden_size, eps=eps)
 
         self.sliding_window_width = neox_args.sliding_window_width
 
@@ -1019,6 +1041,9 @@ class ParallelSelfAttention(nn.Module):
         # =================
 
         output, bias = self.dense(context_layer)
+        if self.output_layernorm is not None:
+            output = self.output_layernorm(output if bias is None else output + bias)
+            bias = None
 
         if self.use_cache:
             output = [output, present]
@@ -1051,6 +1076,14 @@ class ParallelTransformerLayer(nn.Module):
 
         norm, eps = get_norm(neox_args)
 
+        if neox_args.branch_output_norm:
+            # Post-LN: the norms are on the branch outputs (attention / mlp .output_layernorm), so the input norms
+            # are identities. Kept as modules: branch_metrics / numeric_stats hook them to get each branch's input.
+            assert not (neox_args.te_mha or neox_args.te_fp8_mha or neox_args.te_layernorm_mlp), (
+                "branch_output_norm does not support Transformer Engine layers"
+            )
+            norm, eps = (lambda *_args, **_kw: nn.Identity()), None
+
         # Layernorm on the input data.
         self.input_layernorm = norm(neox_args.hidden_size, eps=eps)
         self.use_cache = use_cache
@@ -1067,6 +1100,7 @@ class ParallelTransformerLayer(nn.Module):
         )
 
         if self.num_experts > 1:
+            assert not neox_args.branch_output_norm, "branch_output_norm does not support MoE layers"
             from megatron.model.moe import ParallelDroplessMoE
 
         if self.gpt_j_residual:
@@ -1231,7 +1265,9 @@ class ParallelTransformerLayer(nn.Module):
                             prob=self.hidden_dropout,
                         )
                 else:
-                    output = mlp_output
+                    # (stock NeoX dropped attention_output here; reached when the mlp returns no bias,
+                    # e.g. branch_output_norm or use_bias_in_mlp=False)
+                    output = mlp_output + attention_output
 
                 # output = (x + attn(ln(x)) + mlp(ln(x))
                 output = residual + self.reduce(output)

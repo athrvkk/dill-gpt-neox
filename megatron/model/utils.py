@@ -56,9 +56,14 @@ def get_params_for_weight_decay_optimization(module: Any, neox_args: Any):
 
     for module_ in module.modules():
         if is_no_weight_decay_module(module_):
-            no_weight_decay_params["params"].extend(
-                [p for p in module_._parameters.values() if p is not None]
-            )
+            for p in module_._parameters.values():
+                if p is None:
+                    continue
+                # _weight_decay: a norm gain that opts in (qk_layernorm_weight_decay)
+                if getattr(p, "_weight_decay", False) and neox_args.weight_decay != 0.0:
+                    weight_decay_params["params"].append(p)
+                else:
+                    no_weight_decay_params["params"].append(p)
         else:
             for name, param in module_._parameters.items():
                 if param is None:

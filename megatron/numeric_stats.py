@@ -22,6 +22,8 @@ Forward hooks see the full tensors of the first training micro-batch of every tr
     block NN/post_attention_layernorm  the MLP LayerNorm's output
     block NN/attention              the attention branch output (+ bias)
     block NN/mlp                    the MLP branch output (+ bias)
+                                    (with branch_output_norm: the two LayerNorms are identities, so they
+                                    are the branch input, and attention / mlp are after their output norm)
     block NN/residual               the residual stream after block NN
     final_norm                      the final LayerNorm's output
     logits                          the unembedding output
@@ -139,6 +141,10 @@ class NumericStats:
                 if hasattr(layer, name):
                     self._hook(getattr(layer, name), f"{prefix}/{name}")
                     self.layer_norms[f"{prefix}/{name}"] = getattr(layer, name)
+            for branch in ("attention", "mlp"):  # branch_output_norm (post-LN); its output is the branch hook's
+                output_norm = getattr(getattr(layer, branch), "output_layernorm", None)
+                if output_norm is not None:
+                    self.layer_norms[f"{prefix}/{branch} output_layernorm"] = output_norm
             self._hook(layer.attention, f"{prefix}/attention", add_bias=True)
             self._hook(layer.mlp, f"{prefix}/mlp", add_bias=True)
             self._hook(layer, f"{prefix}/residual")
